@@ -1,1 +1,15 @@
+# Environment & secrets
 .env
+.venv/
+venv/
+
+# Python caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+
+# Local comparison inputs & outputs
+results/
+prompt_*.txt
+*_result.json

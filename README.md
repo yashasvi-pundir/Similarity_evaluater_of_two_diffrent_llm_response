@@ -2,68 +2,57 @@
 
 A Python pipeline for comparing two LLM responses to the same prompt using a **Two-Stage Hybrid Evaluation Funnel**.
 
-Instead of trusting raw embedding similarity (which confuses shared topic with logical agreement) or paying for an LLM judge on every pair, this evaluator routes each `(resp_a, resp_b)` pair through fast, free local models first—escalating only ambiguous or contradictory pairs to a structured **Atomic Claim Decomposition** judge with deterministic Python scoring.
+Instead of trusting raw embedding similarity (which confuses shared topic with logical agreement) or paying for an LLM judge on every pair, this evaluator routes each `(resp_a, resp_b)` pair through fast, free local models first—escalating ambiguous or conflicting pairs to a structured **Atomic Claim Decomposition** judge with deterministic Python scoring.
 
 ---
 
-## Why Cosine Similarity Alone Fails
+## What It Reports
 
-Consider two responses to the same prompt:
+For pairs that enter Stage 2, the evaluator separates every bidirectional claim check into three labeled buckets with exact source/reference quotes and character spans:
 
-- **Response A:** *"To start the database, run `docker compose up -d`. It exposes port 5432."*
-- **Response B:** *"Boot up the container using `docker compose up`. Note that port 5432 is closed by default."*
-
-A standard bi-encoder (`all-MiniLM-L6-v2`) gives these two responses a cosine similarity of **`0.836`** because they share vocabulary and topic—even though they directly contradict each other on both the `-d` flag and whether port `5432` is open.
-
-This evaluator catches that conflict automatically and returns `similarity: 0.0` along with an exact claim-level diff.
+- **`similar`**: Claims confirmed by the opposite response (even when paraphrased).
+- **`neutral`**: Extra claims present in one response that are neither confirmed nor denied by the other.
+- **`contradicting`**: Claims that directly conflict across the two responses (flags, ports, numbers, negations, or opposite instructions).
+- **`similarity_percent`**: Symmetric F1 overlap (`0.0` to `100.0`) showing how much factual agreement actually exists—even when a contradiction fires.
+- **`similarity`**: Strict gated score (`0.0` when any contradiction is found while `strict_contradiction_gate=True`, or raw F1 when `False`).
+- **`breakdown`**: Counts and percentages across all directional checks (`similar_pct`, `neutral_pct`, `contradicting_pct`).
 
 ---
 
 ## Architecture: Fast-to-Slow Evaluation Funnel
 
-Each response pair enters at **Stage 0** and exits as early as possible to minimize latency and API cost:
-
 ```text
-Input: (resp_a, resp_b)
+Input: (resp_a, resp_b, optional user_prompt)
   │
   ▼
-[Stage 0] Exact Match (Python) ─────── Identical ──────► Return 1.0 (0 ms, $0)
+[Stage 0] Exact Match (Python) ─────── Identical ──────► Return 1.0 / 100.0%
   │ Different
   ▼
-[Stage 1A] Bi-Encoder Cosine Sim ───── < 0.50 ─────────► Return 0.0 (~10 ms, $0)
+[Stage 1A] Bi-Encoder Cosine Sim ───── < 0.50 ─────────► Return 0.0 / 0.0%
   │ >= 0.50 (Same Topic)
   ▼
-[Stage 1B] Bidirectional NLI ───────── Entailment ─────► Return 1.0 (~30 ms, $0)
+[Stage 1B] Bidirectional NLI ───────── Entailment ─────► Return 1.0 / 100.0%
   │ Contradiction or Neutral           >= 0.90 both ways
   ▼
-[Stage 2] LLM Atomic Claim Judge ──────────────────────► Return 0.0 (if contradicted)
-          + Deterministic Python F1                      or F1 Score + Exact Diff
+[Stage 2] LLM Atomic Claim Judge ──────────────────────► similar / neutral / contradicting
+          + Deterministic Python F1 & Quote Spans        + similarity_percent + breakdown
 ```
 
 ### Stage Routing Summary
 
-| Stage | Model / Engine | Exit Condition | Output | Latency / Cost |
-| :--- | :--- | :--- | :--- | :--- |
-| **Stage 0** | Pure Python | Normalized string match (`A == B`) | `1.0` | ~0 ms / Free |
-| **Stage 1A** | `sentence-transformers/all-MiniLM-L6-v2` (Bi-Encoder) | Cosine similarity `< 0.50` | `0.0` | ~10 ms / Free (Local) |
-| **Stage 1B** | `cross-encoder/nli-deberta-v3-small` (Cross-Encoder) | Both `A -> B` and `B -> A` entailment `>= 0.90` | `1.0` | ~30 ms / Free (Local) |
-| **Stage 2** | `gemini-3.5-flash-lite` + Pydantic + Python F1 | Any remaining ambiguous or conflicting pair | `0.0` (contradicted) or `F1` + Diff | ~1–3 s / API Call |
-
----
-
-## Key Design Decisions
-
-- **Bi-Encoder + Cross-Encoder Split:** The Bi-Encoder encodes each response independently to reject unrelated topics fast, while the Cross-Encoder reads `[resp_a] [SEP] [resp_b]` jointly to detect paraphrasing, omissions, and negation.
-- **Bidirectional Checking (`A -> B` and `B -> A`):** Logical entailment is asymmetric. Checking only `A -> B` falsely approves cases where `B` is a partial subset of `A`. Bidirectional checks enforce mutual equivalence (`A ⊆ B` and `B ⊆ A`).
-- **Atomic Claim Decomposition:** Rather than asking an LLM for an inconsistent 1–10 score, Stage 2 breaks both responses into standalone factual claims (with pronouns resolved) and verifies each claim against the opposite response as `supported`, `contradicted`, or `missing`.
-- **Deterministic Python Math:** The LLM only classifies individual claims using strict Pydantic JSON schemas (`temperature=0.0`). Python calculates `recall_a`, `recall_b`, the symmetric **F1 score** (harmonic mean), and overrides the final score to `0.0` whenever any contradiction is detected.
+| Stage | Model / Engine | Exit Condition | Output |
+| :--- | :--- | :--- | :--- |
+| **Stage 0** | Pure Python | Normalized string match (`A == B`) | `1.0` (`100.0%`) |
+| **Stage 1A** | `sentence-transformers/all-MiniLM-L6-v2` (Bi-Encoder) | Cosine similarity `< 0.50` | `0.0` (`0.0%`) |
+| **Stage 1B** | `cross-encoder/nli-deberta-v3-small` (Cross-Encoder) | Both `A -> B` and `B -> A` entailment `>= 0.90` | `1.0` (`100.0%`) |
+| **Stage 2** | `gemini-3.5-flash-lite` + Pydantic + Python F1 | Any remaining ambiguous or conflicting pair | `similar` / `neutral` / `contradicting` + `similarity_percent` |
 
 ---
 
 ## Tech Stack
 
 - **Local Stage 1 Models:** `sentence-transformers`, `torch` (`all-MiniLM-L6-v2`, `cross-encoder/nli-deberta-v3-small`)
-- **Stage 2 LLM Judge:** `google-genai` (`gemini-3.5-flash-lite`) with `pydantic` structured outputs
+- **Stage 2 LLM Judge:** `google-genai` (`gemini-3.5-flash-lite`, `ThinkingLevel.MINIMAL`) with `pydantic` structured outputs
 - **Config & Testing:** `python-dotenv`, `pytest`
 
 ---
@@ -130,57 +119,88 @@ python -m pytest -v
 ## Usage
 
 ```python
+import json
 from similarity_evaluator import HybridSimilarityEvaluator
 
 evaluator = HybridSimilarityEvaluator(judge_model="gemini-3.5-flash-lite")
 
-resp_a = "To start the database, run docker compose up -d. It exposes port 5432."
-resp_b = "Boot up the container using docker compose up. Note that port 5432 is closed by default."
-
 result = evaluator.evaluate(
-    resp_a,
-    resp_b,
+    resp_a="PostgreSQL 17 runs on port 5432. Start with docker compose up -d. Data uses a named volume.",
+    resp_b="PostgreSQL 17 listens on port 5432. Start with docker compose up. Caching uses Redis.",
+    user_prompt="How do I run the database container for this project?",
     low_sim_threshold=0.50,
     high_entailment_threshold=0.90,
+    strict_contradiction_gate=True,
+    force_stage2=False,
 )
-print(result)
+print(json.dumps(result, indent=2))
 ```
 
-### Example Output (Stage 2 Escalation)
+- Set **`strict_contradiction_gate=False`** if you want `similarity` to equal `f1_similarity` even when contradictions occur.
+- Set **`force_stage2=True`** when debugging to bypass local Stage 0/1A/1B exits and retrieve claim-level quotes.
+
+### Example Output (Stage 2)
 
 ```json
 {
   "stage_stopped": "Stage 2 (LLM-as-a-Judge Atomic Claims)",
-  "cosine_similarity": 0.836,
-  "nli": {
-    "a_to_b": { "contradiction": 0.91, "entailment": 0.02, "neutral": 0.07 },
-    "b_to_a": { "contradiction": 0.89, "entailment": 0.03, "neutral": 0.08 }
-  },
+  "cosine_similarity": 0.84,
   "similarity": 0.0,
+  "similarity_percent": 33.3,
   "details": {
-    "f1_similarity": 0.5,
+    "f1_similarity": 0.3333,
+    "recall_a": 0.3333,
+    "recall_b": 0.3333,
     "has_contradiction": true,
-    "contradictions": [
+    "breakdown": {
+      "counts": {
+        "similar": 2,
+        "neutral": 2,
+        "contradicting": 2,
+        "total_checks": 6
+      },
+      "percentages": {
+        "similar_pct": 33.3,
+        "neutral_pct": 33.3,
+        "contradicting_pct": 33.3
+      }
+    },
+    "similar": [
       {
-        "claim": "The database container exposes port 5432.",
-        "status": "contradicted",
-        "reason": "The reference text states that port 5432 is closed by default."
+        "direction": "A->B",
+        "claim": "PostgreSQL 17 runs on port 5432.",
+        "status": "supported",
+        "quote_in_source": "PostgreSQL 17 runs on port 5432",
+        "quote_in_reference": "PostgreSQL 17 listens on port 5432",
+        "reason": "Both confirm PostgreSQL 17 on port 5432.",
+        "source_span": { "start": 0, "end": 31 },
+        "reference_span": { "start": 0, "end": 35 }
       }
     ],
-    "only_in_a": ["Run docker compose up with the -d flag."],
-    "only_in_b": []
+    "neutral": [
+      {
+        "direction": "A->B",
+        "claim": "Data uses a named volume.",
+        "status": "neutral",
+        "quote_in_source": "Data uses a named volume",
+        "quote_in_reference": "",
+        "reason": "Reference does not mention storage volumes.",
+        "source_span": { "start": 66, "end": 90 },
+        "reference_span": null
+      }
+    ],
+    "contradicting": [
+      {
+        "direction": "A->B",
+        "claim": "Start with docker compose up -d.",
+        "status": "contradicted",
+        "quote_in_source": "docker compose up -d",
+        "quote_in_reference": "docker compose up",
+        "reason": "Reference omits the detached -d flag.",
+        "source_span": { "start": 44, "end": 64 },
+        "reference_span": { "start": 48, "end": 65 }
+      }
+    ]
   }
 }
 ```
-
----
-
-## Tuning & Threshold Calibration
-
-The default cutoffs (`low_sim_threshold=0.50`, `high_entailment_threshold=0.90`) are conservative starting points for `all-MiniLM-L6-v2` and `nli-deberta-v3-small`.
-
-For production workloads:
-1. Label **50–200 real response pairs** from your domain as *Unrelated*, *Equivalent*, *Partial*, or *Contradiction*.
-2. Log raw `cosine_similarity` and bidirectional `entailment` scores across the dataset.
-3. Set `low_sim_threshold` slightly below the lowest cosine score seen on valid matches, and set `high_entailment_threshold` slightly above the highest entailment score seen on partial or conflicting pairs.
-4. **Swapping the Judge LLM:** To use OpenAI, Groq, or another provider, replace only the client calls inside `_extract_claims` and `_verify_claims_against_text`. Stage 1 filtering, Pydantic schemas, and Python F1 scoring stay unchanged.
